@@ -41,7 +41,25 @@
     .btn-red { background: #dc2626; }
     .btn-gray { background: #334155; }
     .btn-full { width: 100%; }
-    #reader { width: 100%; border-radius: 10px; overflow: hidden; margin-top: 10px; display: none; }
+    #reader { width: 100%; border-radius: 10px; overflow: hidden; margin-top: 10px; display: none; position: relative; background: #000; }
+    #reader video { width: 100%; max-height: 290px; object-fit: cover; display: block; }
+    .scan-guide {
+      position: absolute; inset: 0; pointer-events: none;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .scan-box {
+      width: 90%; height: 46%; border: 2px solid rgba(56,189,248,.9); border-radius: 10px;
+      box-shadow: 0 0 0 9999px rgba(0,0,0,.35); position: relative;
+    }
+    .scan-laser {
+      position: absolute; left: 4%; right: 4%; top: 50%; height: 2px;
+      background: #ef4444; box-shadow: 0 0 8px #ef4444;
+    }
+    .btn-torch {
+      position: absolute; top: 8px; right: 8px; z-index: 5;
+      background: rgba(15,23,42,.75); color: #fbbf24; border: 1px solid #475569;
+      border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
     .badge { display: inline-block; padding: 3px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
     .b-ret { background: #7c2d12; color: #fed7aa; }
     .b-fail { background: #7f1d1d; color: #fecaca; }
@@ -62,10 +80,10 @@
 </head>
 <body>
   <div class="hdr">
-    <h1>📦 XinhStore Kho</h1>
+    <h1>📦 XinhStore Kho <span style="font-size:11px;color:#94a3b8;font-weight:400">v2.3</span></h1>
     <div class="hdr-btns">
       <button class="btn btn-gray" style="padding:7px 10px;font-size:12px" onclick="toggleSettings()">⚙️ API</button>
-      <button class="btn btn-gray" style="padding:7px 10px;font-size:12px" onclick="refreshStats()">🔄</button>
+      <button class="btn btn-gray" style="padding:7px 10px;font-size:12px" onclick="refreshStats(true)">🔄</button>
     </div>
   </div>
 
@@ -218,6 +236,7 @@
         `).join("");
       } catch (err) {
         showToast("Lỗi kết nối API: " + err.message, true);
+        document.getElementById("recentList").innerHTML = `<div style="color:#fca5a5">❌ Không kết nối được API (${err.message}). Bấm ⚙️ API để kiểm tra link hoặc 🔄 để thử lại.</div>`;
       }
     }
 
@@ -241,22 +260,120 @@
       return res.length ? { found: true, matches: res } : null;
     }
 
-    function toggleCamera() {
+    let nativeStream = null;
+    let nativeRaf = null;
+    let torchOn = false;
+
+    function _onBarcodeDetected(decodedText) {
+      const code = String(decodedText || "").trim();
+      if (!code) return;
+      const now = Date.now();
+      if (code === lastScanCode && now - lastScanTime < 2500) return;
+      lastScanCode = code;
+      lastScanTime = now;
+      beep();
+      document.getElementById("inpQuery").value = code;
+      doLookup();
+    }
+
+    function _stopCamera() {
       const el = document.getElementById("reader");
       const btn = document.getElementById("btnCam");
-      if (camActive && html5Qr) {
-        html5Qr.stop().then(() => {
-          camActive = false;
-          el.style.display = "none";
-          btn.textContent = "📷 Bật Camera Quét Mã Vạch";
-          btn.className = "btn btn-blue btn-full";
-        });
+      if (nativeRaf) { cancelAnimationFrame(nativeRaf); nativeRaf = null; }
+      if (nativeStream) {
+        nativeStream.getTracks().forEach(t => t.stop());
+        nativeStream = null;
+      }
+      if (html5Qr) {
+        const ref = html5Qr;
+        html5Qr = null;
+        try { ref.stop().catch(() => {}); } catch (e) {}
+      }
+      camActive = false;
+      torchOn = false;
+      el.innerHTML = "";
+      el.style.display = "none";
+      btn.textContent = "📷 Bật Camera Quét Mã Vạch";
+      btn.className = "btn btn-blue btn-full";
+    }
+
+    async function toggleTorch() {
+      if (!nativeStream) return;
+      const track = nativeStream.getVideoTracks()[0];
+      if (!track) return;
+      try {
+        torchOn = !torchOn;
+        await track.applyConstraints({ advanced: [{ torch: torchOn }] });
+        const tb = document.getElementById("btnTorch");
+        if (tb) tb.textContent = torchOn ? "🔦 Tắt đèn" : "🔦 Bật đèn";
+      } catch (e) {
+        showToast("Máy không hỗ trợ bật đèn Flash trên web", true);
+      }
+    }
+
+    async function toggleCamera() {
+      if (camActive) {
+        _stopCamera();
         return;
       }
+      const el = document.getElementById("reader");
+      const btn = document.getElementById("btnCam");
       el.style.display = "block";
       btn.textContent = "⏹️ Tắt Camera";
       btn.className = "btn btn-red btn-full";
-      // Bật Native BarcodeDetector (nhạy mã vạch ngang CODE_128 gấp 10x) + HD autofocus + khung quét ngang rộng
+
+      // ƯU TIÊN 1: Native BarcodeDetector Full-HD (Google ML Kit trên Android) — quét mã vạch ngang CODE_128 cực nhạy!
+      if ("BarcodeDetector" in window && navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+        try {
+          const detector = new BarcodeDetector({
+            formats: ["code_128", "code_39", "qr_code", "ean_13", "itf", "codabar"]
+          });
+          nativeStream = await navigator.mediaDevices.getUserMedia({
+            video: {
+              facingMode: { ideal: "environment" },
+              width: { ideal: 1920 },
+              height: { ideal: 1080 }
+            },
+            audio: false
+          });
+          const track = nativeStream.getVideoTracks()[0];
+          if (track && track.applyConstraints) {
+            track.applyConstraints({ advanced: [{ focusMode: "continuous" }] }).catch(() => {});
+          }
+          el.innerHTML = `
+            <video id="nativeVid" autoplay playsinline muted></video>
+            <div class="scan-guide"><div class="scan-box"><div class="scan-laser"></div></div></div>
+            <button id="btnTorch" type="button" class="btn-torch" onclick="toggleTorch()">🔦 Bật đèn</button>
+          `;
+          const vid = document.getElementById("nativeVid");
+          vid.srcObject = nativeStream;
+          await vid.play();
+          camActive = true;
+          let busy = false;
+          const scanLoop = () => {
+            if (!camActive) return;
+            if (!busy && vid.readyState >= 2) {
+              busy = true;
+              detector.detect(vid).then(codes => {
+                if (codes && codes.length > 0 && codes[0].rawValue) {
+                  _onBarcodeDetected(codes[0].rawValue);
+                }
+                busy = false;
+              }).catch(() => { busy = false; });
+            }
+            nativeRaf = requestAnimationFrame(scanLoop);
+          };
+          nativeRaf = requestAnimationFrame(scanLoop);
+          return;
+        } catch (err) {
+          _stopCamera();
+          el.style.display = "block";
+          btn.textContent = "⏹️ Tắt Camera";
+          btn.className = "btn btn-red btn-full";
+        }
+      }
+
+      // DỰ PHÒNG (iPhone / Safari chưa có BarcodeDetector): html5-qrcode quét toàn khung hình HD
       const formats = (typeof Html5QrcodeSupportedFormats !== "undefined") ? [
         Html5QrcodeSupportedFormats.CODE_128,
         Html5QrcodeSupportedFormats.CODE_39,
@@ -271,35 +388,14 @@
       });
       html5Qr.start(
         { facingMode: "environment" },
-        {
-          fps: 15,
-          qrbox: function(vw, vh) {
-            return { width: Math.min(340, Math.floor(vw * 0.90)), height: Math.min(130, Math.floor(vh * 0.40)) };
-          },
-          aspectRatio: 1.777,
-          videoConstraints: {
-            facingMode: { ideal: "environment" },
-            width: { ideal: 1280 },
-            height: { ideal: 720 }
-          }
-        },
-        (decodedText) => {
-          const now = Date.now();
-          if (decodedText === lastScanCode && now - lastScanTime < 2500) return;
-          lastScanCode = decodedText;
-          lastScanTime = now;
-          beep();
-          document.getElementById("inpQuery").value = decodedText.trim();
-          doLookup();
-        },
+        { fps: 12 },
+        (decodedText) => _onBarcodeDetected(decodedText),
         () => {}
       ).then(() => {
         camActive = true;
       }).catch(err => {
         showToast("Không mở được camera: " + err, true);
-        el.style.display = "none";
-        btn.textContent = "📷 Bật Camera Quét Mã Vạch";
-        btn.className = "btn btn-blue btn-full";
+        _stopCamera();
       });
     }
 
