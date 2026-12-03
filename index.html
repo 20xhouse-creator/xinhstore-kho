@@ -122,7 +122,18 @@
   <div id="resultArea"></div>
 
   <div class="card">
-    <div style="font-weight:700;margin-bottom:6px;font-size:14px">🕒 Vừa quét gần đây</div>
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+      <div style="font-weight:700;font-size:14px">⏳ Đơn chờ về kho</div>
+      <div id="pendingTabs" style="display:flex;gap:6px">
+        <button class="btn btn-blue" id="tabThht" style="padding:5px 9px;font-size:11.5px" onclick="setPendingTab('thht')">↩️ Trả hàng/HT (<span id="cntThht">0</span>)</button>
+        <button class="btn btn-gray" id="tabFail" style="padding:5px 9px;font-size:11.5px" onclick="setPendingTab('fail')">🚚 Giao thất bại (<span id="cntFail">0</span>)</button>
+      </div>
+    </div>
+    <div id="pendingList" class="muted">Đang tải...</div>
+  </div>
+
+  <div class="card">
+    <div style="font-weight:700;margin-bottom:6px;font-size:14px">🕒 Vừa quét hôm nay</div>
     <div id="recentList" class="muted">Đang tải...</div>
   </div>
 
@@ -212,6 +223,42 @@
     }
 
     let cachedOrders = [];
+    let pendingTab = "thht";
+
+    function _todayStrs() {
+      const d = new Date();
+      const y = d.getFullYear(), m = String(d.getMonth() + 1).padStart(2, "0"), day = String(d.getDate()).padStart(2, "0");
+      return { ymd: `${y}-${m}-${day}`, dmy: `${day}/${m}/${y}` };
+    }
+
+    function setPendingTab(tab) {
+      pendingTab = tab;
+      document.getElementById("tabThht").className = "btn " + (tab === "thht" ? "btn-blue" : "btn-gray");
+      document.getElementById("tabFail").className = "btn " + (tab === "fail" ? "btn-blue" : "btn-gray");
+      renderPendingList();
+    }
+
+    function renderPendingList() {
+      const minD = window._minDate || "2026-11-27";
+      const pendingAll = (cachedOrders || []).filter(o => !o.scanned && (!o.ngay_dat || o.ngay_dat.slice(0, 10) >= minD));
+      const thht = pendingAll.filter(o => String(o.loai_hoan || "").toLowerCase().indexOf("thất bại") === -1);
+      const fail = pendingAll.filter(o => String(o.loai_hoan || "").toLowerCase().indexOf("thất bại") !== -1);
+      document.getElementById("cntThht").textContent = thht.length;
+      document.getElementById("cntFail").textContent = fail.length;
+      const list = pendingTab === "fail" ? fail : thht;
+      const box = document.getElementById("pendingList");
+      if (!list.length) {
+        box.innerHTML = "<div class='muted'>✅ Không có đơn nào đang chờ về kho trong mục này.</div>";
+        return;
+      }
+      box.innerHTML = list.map(o => `
+        <div class="recent-item" style="cursor:pointer" onclick="document.getElementById('inpQuery').value='${o.ma_don_hang}';doLookup();window.scrollTo({top:0,behavior:'smooth'})">
+          <div><b>${o.ma_don_hang}</b> <span class="badge ${pendingTab === 'fail' ? 'b-fail' : 'b-ret'}">${o.loai_hoan || ''}</span></div>
+          <div class="muted">${o.ma_van_don_tra_ve || o.ma_van_don || 'Chưa có MVD'} • ${o.nguoi_mua || ''} • ${(o.ngay_dat || '').slice(0, 10)}</div>
+          <div class="muted" style="color:#cbd5e1">${(o.items || []).join(' + ').slice(0, 80)}</div>
+        </div>
+      `).join("");
+    }
 
     async function refreshStats(forceRefresh) {
       const api = getApiUrl();
@@ -220,15 +267,22 @@
         const resp = await fetch(api + "?action=stats" + (forceRefresh ? "&refresh=1" : ""));
         const data = await resp.json();
         cachedOrders = data.orders || [];
+        window._minDate = data.minDate || "2026-11-27";
         document.getElementById("stTotal").textContent = data.totalReturns ?? "-";
         document.getElementById("stScanned").textContent = data.scannedCount ?? "-";
         document.getElementById("stPending").textContent = data.pendingCount ?? "-";
+        renderPendingList();
         const box = document.getElementById("recentList");
-        if (!data.recentScans || data.recentScans.length === 0) {
-          box.innerHTML = "<div class='muted'>Chưa có lượt quét nào (từ " + (data.minDate || "27/11/2026") + ").</div>";
+        const td = _todayStrs();
+        const todayScans = (data.recentScans || []).filter(s => {
+          const t = String(s.thoi_gian_quet || "");
+          return t.includes(td.ymd) || t.includes(td.dmy);
+        });
+        if (!todayScans.length) {
+          box.innerHTML = "<div class='muted'>Hôm nay (" + td.dmy + ") chưa có lượt quét nào.</div>";
           return;
         }
-        box.innerHTML = data.recentScans.map(s => `
+        box.innerHTML = todayScans.map(s => `
           <div class="recent-item">
             <div><b>${s.ma_don_hang}</b> — <span class="badge b-done">${s.tinh_trang}</span></div>
             <div class="muted">${s.thoi_gian_quet}${s.nguoi_quet ? " • " + s.nguoi_quet : ""}${s.ghi_chu ? " • " + s.ghi_chu : ""}</div>
